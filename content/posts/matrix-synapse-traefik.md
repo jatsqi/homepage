@@ -1,16 +1,16 @@
 +++
 date = '2026-11-20T19:18:46Z'
-draft = true
+draft = false
 title = 'Matrix Synapse Traefik'
 author = 'Johannes Quast'
 +++
 
 There are a lot of guides about self-hosting your own Matrix Homeserver of your choice with Docker, such as Synapse, Tuwunel and so on.
-Unfortunately, for people like me with an existing HomeLab, there seems to be no guide which explains _end-to-end_ how to get to a set up which also supports voice channels and how to expose everything to the internet so me and my friends can have fun. I mean, dont't get me wrong, all of this information is available _somewhere_, but I found this a rather tedious process to piece together all the components I need, so let's change that.
+Unfortunately, for people like me with an existing HomeLab, there seems to be no guide which explains _end-to-end_ how to get to a setup which also supports voice channels and how to expose everything to the internet so me and my friends can have fun. I mean, don't get me wrong, all of this information is available _somewhere_, but I found this a rather tedious process to piece together all the components I need, so let's change that.
 
 At the end of this guide, we will have a Docker setup
 
-* ... that includes Synapse as our Homeserver. I mainly chose Synapse as its the current "reference implementation" and I very much prefer stability over feature richness. Users will be able to register/login via `user-id@yourdomain.tld`.
+* ... that includes Synapse as our Homeserver. I mainly chose Synapse as it's the current "reference implementation" and I very much prefer stability over feature richness. Users will have Matrix IDs like `@user-id:yourdomain.tld`.
 * ... that supports voice channels via a separate LiveKit server.
 * **(optional)** ... that uses Traefik as a reverse proxy to expose everything to the Internet, so my friends don't need a VPN to interact with the services. For the RTC part in particular that's something I've not found for Traefik in the official documentation. However, there are guides available for [Nginx, Caddy and HAProxy](https://github.com/element-hq/element-call/blob/main/docs/self_hosting.md) if you want to use a different reverse proxy.
 
@@ -19,9 +19,10 @@ At the end of this guide, we will have a Docker setup
 We need:
 
 * A server with [Docker](https://docs.docker.com/engine/install/) installed.
+* For the Traefik section: an existing Traefik instance with the file provider, an HTTPS entry point and valid certificates. Traefik must be able to reach the Docker host.
 * A public IP address and a domain `yourdomain.tld`.
   * For the (sub-)domains `yourdomain.tld`, `matrix.yourdomain.tld`, `matrix-rtc.yourdomain.tld` you have to set up A records pointing to the public IP address.
-  * Technically, we don't need the `metric.yourdomain.tld` subdomain, but we will set it up anyway in case the domain will be used for serving other things (like a website, ...). Thus, we will delegate all the matrix related traffic to `matrix-rtc.yourdomain.tld` later.
+  * Technically, we don't need the `matrix.yourdomain.tld` subdomain, but we will set it up anyway in case the root domain will be used for serving other things (like a website, ...). Thus, we will delegate all the Matrix homeserver traffic to `matrix.yourdomain.tld` later.
 * A bit of patience...
 
 ## Setting up the Homeserver itself
@@ -69,21 +70,21 @@ The corresponding `.env` file, which you can also just inline, should look like 
 POSTGRES_PASSWORD=<my super cool password>
 ```
 
-There are few things going on here, so let's discuss them:
+There are a few things going on here, so let's discuss them:
 
 * The compose file consists of two services at the moment: the Synapse server and its database.
-* The data will be stored in two local folders, namely `synapse-db` and `synapse-data` for the database and configuration files respectively. You can also use bind mounts here, but let's keep things simple and just use local folders.
-* We map port `8008`, so that the reverse proxy we set up later can reach the server. Note that we never expose this port to the internet directly.
+* The data will be stored in two local folders, namely `synapse-db` and `synapse-data` for the database and configuration files respectively. You can also use named Docker volumes here, but let's keep things simple and just use local folders.
+* We map port `8008`, so that the reverse proxy we set up later can reach the server. Note that we never expose this port to the internet directly. Docker publishes these ports on all host interfaces by default, so be careful when the server is already exposed to the internet.
 * The `.env` file contains our passwords.
 
 Next, we can continue with the configuration for Synapse. First, we need to generate a signing key and a default configuration file for Synapse.
 
 ```shell
-docker run -it --rm --volume ./synapse-data:/data -e SYNAPSE_SERVER_NAME=<yourdomain.tld> -e SYNAPSE_REPORT_STATS=yes matrixdotorg/synapse:latest generate
+docker run -it --rm --volume "$(pwd)/synapse-data:/data" -e SYNAPSE_SERVER_NAME=yourdomain.tld -e SYNAPSE_REPORT_STATS=no matrixdotorg/synapse:latest generate
 ```
 
 This will spin up a Synapse docker container and run the `generate` command, which generates a local `synapse-data` folder containing three files.
-You will be asked to enter your domain which will later be used by your users to login!
+The domain is supplied through `SYNAPSE_SERVER_NAME` and will later be part of your users' Matrix IDs.
 Afterwards, the file structure should look like this:
 
 ```
@@ -91,15 +92,13 @@ synapse-data/
 ├─ homeserver.yaml
 ├─ <domain.tld>.signing.key
 ├─ <domain.tld>.log.config
-synapse-db/
-├─ ...
 docker-compose.yml
 ```
 
-We are only interested in the `homeserver.yaml`, for now, so let's open it and see what it's inside!
+We are only interested in the `homeserver.yaml`, for now, so let's open it and see what's inside! Keep the generated secrets rather than replacing them with the placeholders below.
 
 ```yaml
-server_name: "<yourdomain.tld>"
+server_name: "yourdomain.tld"
 pid_file: /data/homeserver.pid
 
 listeners:
@@ -130,7 +129,7 @@ trusted_key_servers:
 ```
 
 That's a fairly small configuration file for such a service. Indeed, there are a [lot more options](https://element-hq.github.io/synapse/latest/usage/configuration/config_documentation.html) you can configure, but let's keep things simple for now.
-One thing we have to edit is the `database` section, as we are **not** using SQLLite, but the shiny PostgreSQL database we added to the compose file earlier.
+One thing we have to edit is the `database` section, as we are **not** using SQLite, but the shiny PostgreSQL database we added to the compose file earlier.
 
 ```yaml
 database:
@@ -142,26 +141,26 @@ database:
     # Replace the password!
     password: <your password from the .env file>
     database: synapse
-    # Name of the the database container in the compose file.
+    # Name of the database container in the compose file.
     host: synapse_db
     port: 5432
-    # "cp" means "connection pool", we just leave it on default values.
+    # "cp" means "connection pool", we just leave it at the default values.
     cp_min: 5
     cp_max: 10
 ```
 
-And voila, we have set up ourself a Homeserver.
+And voilà, we have set up ourselves a Homeserver.
 
 ### Traffic Delegation
 
-At the beginning I mentioned that there are cases where we the root domain itself is already serving something else, e.g. a small blog like this one.
+At the beginning I mentioned that there are cases where the root domain itself is already serving something else, e.g. a small blog like this one.
 Thus, we would like to delegate all matrix related traffic to a dedicated subdomain, e.g. to `matrix.yourdomain.tld`, which we'll set up next.
-For that, we have to somehow tell everyone connecting to our homeserver and that even though the user ids look like `user-id@yourdomain.tld`, they should please contact `matrix.yourdomain.tld` instead. This can be achieved by serving so called `.well-known` files, i.e., some files which "point" to the right subdomain:
+For that, we have to somehow tell everyone connecting to our homeserver that even though the user IDs look like `@user-id:yourdomain.tld`, they should please contact `matrix.yourdomain.tld` instead. This can be achieved by serving so-called `.well-known` files, i.e., some files which "point" to the right subdomain:
 
 * `yourdomain.tld/.well-known/matrix/server`, used by **other Matrix servers** (federation peers) to find out where your actual homeserver is when they want to send federated traffic to your domain.
 * `yourdomain.tld/.well-known/matrix/client`, used by **Matrix clients** for the same purpose.
 
-As traffic is only a proxy, we have to use a real webserver like `Nginx` to serve these files.
+As Traefik is only a proxy, we use a webserver like `Nginx` to serve these files.
 For that, we simply add a webserver to our existing `docker-compose.yml`.
 
 ```yaml
@@ -170,6 +169,8 @@ For that, we simply add a webserver to our existing `docker-compose.yml`.
     restart: "always"
     volumes:
       - ./nginx-data/default.conf:/etc/nginx/conf.d/default.conf:ro
+    ports:
+      - "8080:80"
 ```
 
 A simple `default.conf` which we put into the `nginx-data` folder could look like this:
@@ -195,7 +196,7 @@ server {
 }
 ```
 
-With that, our final folder structure should like this:
+With that, our final folder structure should look like this (`synapse-db` is created when PostgreSQL starts):
 
 ```
 synapse-data/
@@ -211,22 +212,24 @@ docker-compose.yml
 
 And just like that, we have a very simple Synapse set up!
 
-## (Optional) RTC for voice calls
+## RTC for voice calls
 
 Next, we want to add support for _voice channels_ using LiveKit.
 Instead of letting one big service (e.g. Synapse) handle all of the features, Matrix outsources this part to an SFU (Selective Forwarding Unit), and the de-facto standard for this in the Matrix world is [LiveKit](https://livekit.io/).
 I doubt that this changes anytime soon, but nobody knows.
-An SFU works a little differently than one might expect: every participant sends their audio and video exactly **once** to the SFU, which then forwards the streams to everyone else in the call. You can image this like some kind of audio mixer which does the heavy lifting of combining and distributing audio streams on a remote server.
+An SFU works a little differently than one might expect: every participant sends their audio and video to the SFU rather than separately to everyone else in the call. You can imagine this like some kind of distributor which forwards the streams on a remote server without mixing them.
 
 Of course, we don't want random people joining our calls, so LiveKit expects its clients to present a valid token.
 For LiveKit, we'll need two different services:
 
-1) A service handling authentication via. JSON Web Tokens (JWT), namely the `lk-jwt-service` maintained by Element.
+1) A service handling authentication via JSON Web Tokens (JWT), namely the `lk-jwt-service` maintained by Element.
 2) A service providing the necessary endpoints for talking to each other, namely LiveKit itself.
+
+The standalone OpenID-to-JWT flow below is supported by `lk-jwt-service` `0.10.0`, but deprecated. Later releases require an [application-service integration](https://github.com/element-hq/lk-jwt-service), so be careful when replacing the tag with :latest.
 
 ```yaml
   matrix-rtc-jwt:
-    image: ghcr.io/element-hq/lk-jwt-service:latest
+    image: ghcr.io/element-hq/lk-jwt-service:0.10.0
     container_name: matrix-rtc-jwt
     environment:
       - LIVEKIT_JWT_BIND=:8080
@@ -244,7 +247,7 @@ For LiveKit, we'll need two different services:
     command: --config /etc/livekit.yaml
     restart: unless-stopped
     volumes:
-      - ./config/rtc-data/livekit.yml:/etc/livekit.yaml:ro
+      - ./rtc-data/livekit.yaml:/etc/livekit.yaml:ro
     ports:
       - "7880:7880/tcp"
       - "7881:7881/tcp"
@@ -258,11 +261,11 @@ The client then trades this token at the `lk-jwt-service` in exchange for a sign
 So Synapse only vouches for your identity, the whole media stuff happens without it ever seeing a single audio packet.
 We have to set a few environment variables to make this work.
 * The `LIVEKIT_KEY` and `LIVEKIT_SECRET` pair is used to sign those JWTs.
-It has to match the key pair in the LiveKit configuration **exactly**, otherwise the server will reject every single token. Note that we set the environment variables on the JWT service, not the LiveKit service itself!
-* `LIVEKIT_URL` is the address which gets handed to the clients inside the JWT, so they know where to actually connect to.
-* `LIVEKIT_FULL_ACCESS_HOMESERVERS` is a whitelist: only users coming from the listed homeserver(s) get access, everyone else is politely turned away.
+It has to match the key/secret pair in the LiveKit configuration **exactly**, otherwise the server will reject every single token. Note that we set the environment variables on the JWT service, not the LiveKit service itself!
+* `LIVEKIT_URL` is the address which gets handed to the clients alongside the JWT, so they know where to actually connect to.
+* `LIVEKIT_FULL_ACCESS_HOMESERVERS` lists the homeservers whose users may create LiveKit rooms. Users from other homeservers can still join existing rooms, so this is **not** a general access whitelist.
 * The LiveKit server itself needs surprisingly little: we simply point it at a configuration file which we mount read-only into the container.
-* Port `7880` is used for the signaling, `7881` acts as a TCP fallback for clients behind restrictive firewalls (TURN), and the UDP range `50100-50200` is used for the audio traffic.
+* Port `7880` is used for the signaling, `7881` acts as a TCP fallback for clients behind restrictive firewalls, and the UDP range `50100-50200` is used for the audio traffic.
 
 A **key/secret pair** can be generated either using a random generator or by invoking `docker run --rm livekit/livekit-server:latest generate-keys`, which is probably the better way. The output should look like this (**DO NOT USE THESE EXAMPLE KEYS**):
 
@@ -272,21 +275,42 @@ API Key:  API7oXFaaCcLCLS
 API Secret:  gU8OsXRDSPTk9gq2xV1zXE3e2QZHww45OvTODrSKzLI
 ```
 
-The `livekit.yml` goes into the `config/rtc-data` folder and is quite easy to configure as well:
+The `livekit.yaml` goes into the `rtc-data` folder and is quite easy to configure as well:
 
 ```yaml
 port: 7880
 bind_addresses:
   - ""
 rtc:
+  use_external_ip: true
   tcp_port: 7881
   port_range_start: 50100
   port_range_end: 50200
 keys:
   <some random key>: <some random secret>
+room:
+  auto_create: false
 ```
 
 The `keys` section **must** contain the very same key/secret pair we exported to the JWT service earlier (via environment variables).
+`room.auto_create: false` ensures LiveKit does not bypass the JWT service's room-creation restriction. `rtc.use_external_ip` discovers the public IP via STUN, so you don't have to hardcode it.
+
+Clients also need to be able to somehow discover the RTC backend. For this, just add the following settings to `homeserver.yaml` we created earlier:
+
+```yaml
+experimental_features:
+  msc3266_enabled: true
+  msc4143_enabled: true
+  msc4222_enabled: true
+max_event_delay_duration: 24h
+rc_message:
+  per_second: 0.5
+  burst_count: 30
+rc_delayed_event_mgmt:
+  per_second: 1
+  burst_count: 20
+```
+
 With that, our directory structure should look like this:
 
 ```
@@ -305,8 +329,8 @@ docker-compose.yml
 
 ## Wiring everything together with Traefik
 
-Now that we have all services set up, let's expose everything to the internet via a reverse proxy. I'm going to use Traefik for this, but there are many options available (such as Caddy, Nginx, HAProxy, ...). I will only cover how to correctly configure routers and services, not the Traefik service itself. The complete config can be found below.
-In short, we have to set up various rules to correctly redirect incoming requests to the correct services. For e.g. the JWT service, we have to do some addition processing to strip away certain path segments that only used to "choose" the correct service.
+Now that we have all services set up, let's expose everything to the internet via a reverse proxy. I'm going to use Traefik for this, but there are many options available (such as Caddy, Nginx, HAProxy, ...). I will only cover how to correctly configure routers and services, not the Traefik service itself. The dynamic HTTP config can be found below.
+In short, we have to set up various rules to correctly route incoming requests to the correct services. For e.g. the JWT service, we have to do some additional processing to strip away certain path segments that are only used to "choose" the correct service.
 
 ```
 http:
@@ -375,7 +399,7 @@ Let's briefly walk through what is happening here:
 * The `well-known` router hands everything on the root domain over to our Nginx, which serves the delegation files we set up earlier, so clients know to contact `matrix.yourdomain.tld` instead.
 * The two `rtc-*` routers split the traffic on `matrix-rtc.yourdomain.tld` by path: requests to `/livekit/jwt/sfu/get` and `/livekit/jwt/healthz` belong to the JWT service, everything else is the SFU itself.
 For the JWT service, we additionally strip the `/livekit/jwt` prefix, as the service does not expect it.
-* One thing is also important to mention: Traefik does **not** handle the UDP traefik. These ports have to be opened in the firewall directly and forwarded to the LiveKit container (this can be done with e.g. Destination NAT in OpnSense).
+* One thing is also important to mention: this Traefik HTTP configuration does **not** handle the media traffic. UDP `50100-50200` and TCP `7881` have to be opened in the firewall directly and forwarded to the LiveKit container without changing the port numbers (this can be done with e.g. Destination NAT in OPNsense).
 
 Finally, we can start everything up:
 
@@ -390,9 +414,9 @@ And that's it! We now have a fully functional Matrix homeserver with voice chann
 Of course, there is always room for improvement: one could set up automatic backups for the `synapse-db` and `synapse-data` folders, plug the whole thing into a monitoring stack (Grafana, Prometheus, ...). I'm also considering doing another blog post about everything related to the correct firewall setup, but only time will tell...
 But those are exercises left to the reader for now, as they say I guess.
 
-I hope this guide helped you getting your own instance up and running, and maybe saved you one or two hours of piecing together scattered documentation.
+I hope this guide helped you get your own instance up and running, and maybe saved you one or two hours of piecing together scattered documentation.
 If you run into any issues, feel free to reach out. Thanks for reading!
 
 ## Contact
 
-If something isn't working like it should or you have trouble configuring something, just ping me on Matrix (@jatsqi:quesoke.de) and we can have a look. As always, these setup are far away from being trivial, so some minor or major hiccups are to be expected I think.
+If something isn't working like it should or you have trouble configuring something, just ping me on Matrix (@jatsqi:quesoke.de) and we can have a look. As always, these setups are far away from being trivial, so some minor or major hiccups are to be expected I think.
