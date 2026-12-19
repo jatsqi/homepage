@@ -1,7 +1,7 @@
 +++
 date = '2026-11-20T19:18:46Z'
 draft = false
-title = 'Matrix Synapse Traefik'
+title = 'Self-Hosting a Matrix Homeserver with Synapse, LiveKit Voice Channels and Traefik'
 author = 'Johannes Quast'
 +++
 
